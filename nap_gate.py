@@ -6,8 +6,9 @@ roblox-research/nap_gate.py в пространстве: правишь там �
 
 Запрос только «защищённый», как в тесте: лицо профиля реги (accounts_p2p.reg_info.data.fingerprint),
 curl_cffi impersonate chrome, свой прокси бота (accounts_p2p.proxy -> group_proxies; снят — живой
-прокси той же группы, см. bot_proxy), без CSRF и logout, без ретраев. Нет лица или живого прокси —
-бота не проверяем и наружу не пускаем.
+прокси той же группы, см. bot_proxies), без CSRF и logout, без ретраев. Исключение — proxy_error:
+запрос до Roblox не дошёл, пробуем следующий живой прокси группы (всего до PROXY_TRIES).
+Нет лица или живого прокси — бота не проверяем и наружу не пускаем.
 
 Кука, адрес прокси и текст исключений в лог не идут — только тип исключения.
 Самопроверка без сети: python nap_gate.py
@@ -23,6 +24,7 @@ URL = 'https://usermoderation.roblox.com/v2/not-approved'
 # ponytail: кэш результата на бота. Проба раз в час доказанно безопасна (A/B), чаще не проверяли
 RECHECK = timedelta(hours=1)
 PAUSE = {'challenge': 6 * 3600, 'rate_limited': 30 * 60}   # стоп ВСЕХ проверок процесса, сек
+PROXY_TRIES = 3   # ponytail: прокси на одну пробу при proxy_error; 3 × таймаут 20 с — предел задержки цикла
 EVENT = 'bot_gate_blocked'
 GREASE = ' (:-./);=?_'
 PERMS = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]
@@ -127,17 +129,20 @@ def paused():
     return _pause['why'] if time.time() < _pause['until'] else None
 
 
-def bot_proxy(proxies, proxy_id):
-    """Свой прокси бота. Снят (valid False) -> живой прокси той же группы: прод (бэк свопа, `bots`)
-    держит у бота только group_id и сам ходит через живой прокси группы (16.11: у 97 из 193 ботов
-    /broken свой прокси снят, not_owned). Привязку в accounts_p2p не меняем.
-    ponytail: первый живой по _id — одна и та же замена на каждой пробе; балансировать, если упрёмся."""
-    px = proxies.find_one({'_id': proxy_id}) if proxy_id else None
-    if px and px.get('valid') is False and px.get('group_id'):
-        px = proxies.find_one({'group_id': px['group_id'], 'valid': {'$ne': False}}, sort=[('_id', 1)])
-        if px:
-            logging.info('nap gate: свой прокси снят, проба через живой прокси группы')
-    return px if px and px.get('valid') is not False else None
+def bot_proxies(proxies, proxy_id):
+    """Прокси для пробы по порядку: свой, если не снят (valid False), потом живые той же группы по _id.
+    Прод (бэк свопа, `bots`) держит у бота только group_id и сам ходит через живой прокси группы
+    (16.11: у 97 из 193 ботов /broken свой прокси снят, not_owned). Привязку в accounts_p2p не меняем.
+    08.12: valid в базе отстаёт — «живой» прокси бывает мёртвым, и раньше бот с таким первым прокси
+    ловил proxy_error на каждой пробе (5 ботов свопа MM2 после разлока). Поэтому список, а не один."""
+    own = proxies.find_one({'_id': proxy_id}) if proxy_id else None
+    if not own:
+        return []
+    out = [own] if own.get('valid') is not False else []
+    if own.get('group_id'):
+        out += [p for p in proxies.find({'group_id': own['group_id'], 'valid': {'$ne': False}},
+                                        sort=[('_id', 1)], limit=PROXY_TRIES + 1) if p['_id'] != own['_id']]
+    return out[:PROXY_TRIES]
 
 
 def _probe(acc, proxies, cookie):
@@ -146,14 +151,19 @@ def _probe(acc, proxies, cookie):
         return 'no_cookie', None, None, None
     if not re.search(r'Chrome/\d+', fp.get('user_agent') or ''):
         return 'no_fingerprint', None, None, None
-    px = bot_proxy(proxies, acc.get('proxy'))
-    if not px:
+    pxs = bot_proxies(proxies, acc.get('proxy'))
+    if not pxs:
         return 'no_proxy', None, None, None   # прямого соединения не бывает
-    try:
-        return (*check(fp, cookie, proxy_url(px)), None)
-    except Exception as e:  # текст не пишем: в нём бывает URL прокси с паролем
-        name = type(e).__name__
-        return ('proxy_error' if 'proxy' in name.lower() or 'CONNECT' in str(e) else 'transport_error'), None, None, name
+    for i, px in enumerate(pxs):
+        if i:
+            logging.info('nap gate: proxy_error, проба через следующий живой прокси группы')
+        try:
+            return (*check(fp, cookie, proxy_url(px)), None)
+        except Exception as e:  # текст не пишем: в нём бывает URL прокси с паролем
+            name = type(e).__name__
+            if not ('proxy' in name.lower() or 'CONNECT' in str(e)):
+                return 'transport_error', None, None, name   # мог дойти до Roblox — не повторяем
+    return 'proxy_error', None, None, name
 
 
 def gate(accounts, proxies, acc_id, cookie, action, target, send_event, stage=None, also=()):
@@ -255,19 +265,46 @@ def _selfcheck():
     k = len(acc.sets)
     assert gate(acc, Col(), 1, 'C', 'a', 't', send)['outcome'] == 'paused' and len(acc.sets) == k
     _pause.update(until=0.0, why=None)
-    # свой прокси снят -> первый живой той же группы; в группе живых нет / нет group_id -> None
+    # свой снят -> живые той же группы по _id; свой жив -> он первый; живых нет / нет group_id -> []
     class Px:
         def __init__(self, rows):
             self.rows = rows
 
-        def find_one(self, q, proj=None, sort=None):
-            hit = [r for r in self.rows if all(r.get(k) == v if not isinstance(v, dict) else r.get('valid') is not False
-                                               for k, v in q.items())]
-            return min(hit, key=lambda r: r['_id']) if hit else None
+        def find(self, q, proj=None, sort=None, limit=0):
+            hit = sorted((r for r in self.rows if all(r.get(k) == v if not isinstance(v, dict) else r.get('valid') is not False
+                                                      for k, v in q.items())), key=lambda r: r['_id'])
+            return hit[:limit or None]
+
+        def find_one(self, q, proj=None):
+            return next(iter(self.find(q)), None)
     rows = [{'_id': 1, 'group_id': 'g', 'valid': False}, {'_id': 3, 'group_id': 'g', 'valid': True},
             {'_id': 2, 'group_id': 'g'}, {'_id': 4, 'group_id': 'h', 'valid': False}, {'_id': 5, 'valid': False}]
-    assert bot_proxy(Px(rows), 1)['_id'] == 2 and bot_proxy(Px(rows), 3)['_id'] == 3
-    assert bot_proxy(Px(rows), 4) is None and bot_proxy(Px(rows), 5) is None and bot_proxy(Px(rows), None) is None
+    ids = lambda pid: [p['_id'] for p in bot_proxies(Px(rows), pid)]
+    assert ids(1) == [2, 3] and ids(3) == [3, 2] and ids(4) == ids(5) == ids(None) == []
+    big = [{'_id': i, 'group_id': 'g'} for i in range(10)]
+    assert [p['_id'] for p in bot_proxies(Px(big), 5)] == [5, 0, 1], 'свой первым, всего PROXY_TRIES'
+    # proxy_error -> следующий прокси; transport_error -> стоп (мог дойти до Roblox); все мёртвые -> proxy_error
+    class ProxyError(Exception):
+        pass
+    calls = []
+    def fake(errs):
+        def f(fp_, cookie, url):
+            calls.append(url)
+            if len(calls) <= len(errs):
+                raise errs[len(calls) - 1]
+            return 'clean', None, None
+        return f
+    px = Px([{'_id': i, 'group_id': 'g', 'login': 'l', 'pass': 'p', 'ip': f'10.0.0.{i}', 'port': 1} for i in range(1, 6)])
+    bot = {'proxy': 1, 'reg_info': {'data': {'fingerprint': fp}}}
+    real = check
+    try:
+        for errs, want, n in (([ProxyError()], 'clean', 2), ([TimeoutError()], 'transport_error', 1),
+                              ([ProxyError()] * 3, 'proxy_error', 3)):
+            calls.clear()
+            globals()['check'] = fake(errs)
+            assert _probe(bot, px, 'C')[0] == want and len(calls) == n, (errs, want, calls)
+    finally:
+        globals()['check'] = real
     print('nap_gate selfcheck ok')
 
 
