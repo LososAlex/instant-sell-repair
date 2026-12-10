@@ -33,7 +33,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 
 import psycopg2
@@ -334,6 +334,75 @@ def repair_private(client, b, name):
                         + ' VIP-ссылку и код' + (f' (VIP до {until:%d.%m})' if until else ''), 'general')
 
 
+# ─── удержание после разлока (unlock_hold, с 11.12) ──────────────────────────
+# Волна — боты в mongo unlock_hold (заполняет instant-sell/unlock_hold.py). Разлоченного бота волны держим в BROKEN,
+# пока Макс не разлочит всю волну, но не дольше UNLOCK_HOLD_MAX_H от первого разлока в ней; потом волна уходит в
+# прод разом, и ротатор пакует её одной разгрузкой — приёмников меньше. Банят через 10–24 ч ОТ РАЗЛОКА, поэтому
+# держим часы, не дни. Бот не в волне или волна выпущена — как раньше.
+UNLOCK_FAILED = ('perm_banned', 'not_lock:ban', 'banned_after_unlock')
+
+
+def unlock_state(t):
+    """Последний тикет бота -> ready (разлочен, кука готова) / out (уже в проде или не разлочится) / wait."""
+    t = t or {}
+    res = str(t.get('unlock_result') or '')
+    if res.startswith('unlocked'):
+        return {'fixed': 'ready', 'resolved': 'out'}.get(t.get('status'), 'wait')
+    return 'out' if res in UNLOCK_FAILED or t.get('status') == 'failed' else 'wait'
+
+
+def wave_release(tickets, now, max_h):
+    """Последние тикеты ботов волны -> 'all' (ждать некого) / 'timeout' (первый разлок старше max_h ч) / None."""
+    if 'wait' not in [unlock_state(t) for t in tickets]:
+        return 'all'
+    first = min((t.get('unlock_claimed_at') or t.get('claimed_at') for t in tickets
+                 if str((t or {}).get('unlock_result') or '').startswith('unlocked')), default=None)
+    return 'timeout' if first and now - first >= timedelta(hours=max_h) else None
+
+
+def last_unlock(client, bot_id):
+    """Последний тикет бота с полями разлока (last_ticket их не отдаёт)."""
+    return rq._coll(client).find_one({'bot_id': bot_id}, sort=[('created_at', -1)], projection={
+        'status': 1, 'unlock_result': 1, 'unlock_claimed_at': 1, 'claimed_at': 1}) or {}
+
+
+def held(client, _id, name):
+    """True — бот разлочен, но его волна ещё ждёт: в прод не возвращаем. Выпуск — всей волне разом."""
+    if unlock_state(last_unlock(client, _id)) != 'ready':
+        return False
+    hc = client[config.MONGO_DB]['unlock_hold']
+    h = hc.find_one({'_id': _id, 'status': 'held'})
+    if not h:
+        return False
+    ids = [d['_id'] for d in hc.find({'wave': h['wave']}, {'_id': 1})]
+    why = wave_release([last_unlock(client, i) for i in ids], datetime.utcnow(), config.UNLOCK_HOLD_MAX_H)
+    if not why:
+        logging.info('удержание: %s ждёт волну %s', name, h['wave'])
+        return True
+    if hc.update_many({'wave': h['wave'], 'status': 'held'}, {'$set': {
+            'status': 'released', 'released_at': datetime.utcnow(), 'release_reason': why}}).modified_count:
+        tg.send_message(f'Волна разлока <b>{h["wave"]}</b> ({len(ids)} ботов) выпущена в прод: '
+                        + ('все разлочены' if why == 'all' else
+                           f'с первого разлока прошло {config.UNLOCK_HOLD_MAX_H} ч'), 'general')
+    return False
+
+
+def hold_selfcheck():
+    now = datetime(2026, 12, 11, 12)
+    rdy = {'status': 'fixed', 'unlock_result': 'unlocked:success', 'unlock_claimed_at': now - timedelta(hours=1)}
+    old = {**rdy, 'unlock_claimed_at': now - timedelta(hours=5)}
+    wait = {'status': 'queued', 'reason': 'moderated'}
+    assert unlock_state(rdy) == 'ready' and unlock_state(wait) == 'wait' and unlock_state(None) == 'wait'
+    assert unlock_state({'status': 'resolved', 'unlock_result': 'unlocked:manual'}) == 'out', 'уже в проде'
+    assert unlock_state({'status': 'queued', 'unlock_result': 'perm_banned'}) == 'out', 'бан — не ждём'
+    assert unlock_state({'status': 'queued', 'unlock_result': 'colon_password'}) == 'wait', 'двоеточие Макс доделает'
+    assert unlock_state({'status': 'queued', 'unlock_result': 'unlocked:success'}) == 'wait', 'кука ещё не готова'
+    assert wave_release([rdy, rdy], now, 3) == 'all'
+    assert wave_release([rdy, wait], now, 3) is None, 'волна не разлочена, 1 ч — держим'
+    assert wave_release([old, wait], now, 3) == 'timeout', 'первый разлок 5 ч назад — выпускаем'
+    assert wave_release([wait, wait], now, 3) is None, 'разлоченных нет — держать некого'
+
+
 def handle_broken(client, b):
     """Один бот из /broken. Диспатч по reason (см. config)."""
     name = b.get('roblox_nickname')
@@ -382,6 +451,8 @@ def handle_broken(client, b):
     if last and last['status'] in rq.ACTIVE_STATUSES:
         return  # уже чинят
     if last and last['status'] == 'fixed':
+        if held(client, _id, name):
+            return  # разлочен, ждёт свою волну
         apply_fixed(client, b, doc, last, name)
         return
 
@@ -654,6 +725,7 @@ def selfcheck():
     assert ev({'game': 7})['stage'] == config.STAGE
     assert game_of({'game': 4}).get('service') == mm2.get('service') and 'service' not in game_of({'game': 7})
     gate_selfcheck()
+    hold_selfcheck()
     print('selfcheck ok')
 
 
