@@ -161,7 +161,9 @@ def _probe(acc, proxies, cookie):
             return (*check(fp, cookie, proxy_url(px)), None)
         except Exception as e:  # текст не пишем: в нём бывает URL прокси с паролем
             name = type(e).__name__
-            if not ('proxy' in name.lower() or 'CONNECT' in str(e)):
+            # curl (7) «Failed to connect to <хост> over proxy» — соединение через прокси не встало, до Roblox
+            # не дошло: тоже следующий прокси (11.12: мёртвый первый прокси группы держал 5 ботов на transport_error)
+            if not ('proxy' in name.lower() or 'CONNECT' in str(e) or 'over proxy' in str(e)):
                 return 'transport_error', None, None, name   # мог дойти до Roblox — не повторяем
     return 'proxy_error', None, None, name
 
@@ -299,7 +301,8 @@ def _selfcheck():
     real = check
     try:
         for errs, want, n in (([ProxyError()], 'clean', 2), ([TimeoutError()], 'transport_error', 1),
-                              ([ProxyError()] * 3, 'proxy_error', 3)):
+                              ([ProxyError()] * 3, 'proxy_error', 3),
+                              ([ConnectionError('curl: (7) Failed to connect to x:443 over proxy y')], 'clean', 2)):
             calls.clear()
             globals()['check'] = fake(errs)
             assert _probe(bot, px, 'C')[0] == want and len(calls) == n, (errs, want, calls)
