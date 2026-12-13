@@ -134,7 +134,7 @@ Adopt — `adopt_swap`; по `roblox_id`) и шлём `PATCH /bots/repair` с `p
 не чинит, пока не разлочена вся волна: `fixed`-тикет с `unlock_result = unlocked:*` и запись волны `held` →
 пропуск. Волна выходит в прод разом (`status = released`, алерт в `general`), когда ждать некого (у каждого бота
 волны тикет разлочен с готовой кукой, уже в проде или бан: `perm_banned`, `not_lock:ban`, `banned_after_unlock`)
-или когда с первого разлока в ней (`unlock_claimed_at`) прошло `UNLOCK_HOLD_MAX_H` (3 ч). Дальше обычный repair, и
+или когда с первого разлока в ней (`unlock_claimed_at`) прошло `UNLOCK_HOLD_MAX_H` (1 ч, до 13.12 — 3 ч). Дальше обычный repair, и
 ротатор пакует волну одной разгрузкой — приёмников меньше, чем когда боты приходят по одному. `colon_password` —
 ждём (Макс доделывает). Бот не в волне или волна выпущена — как раньше. Выпустить руками —
 `unlock_hold.py --release <волна>`. Проверка — `hold_selfcheck` в `--selfcheck`.
