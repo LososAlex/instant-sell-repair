@@ -594,7 +594,7 @@ def kill_captcha_empty(client, bots):
     """Капча + 0 предметов -> DEAD (Алексей, 14.10): чинить капчу руками ради пустого бота
     незачем, а BROKEN держит место в лимите парка. Стока нет — терять нечего, ротатор
     переведёт запись в done и зальёт замену. Возвращает bot_id списанных."""
-    if not (config.CV_KEY and config.SWAPS_PG_DSN):
+    if not (config.WRITE_OFF_CAPTCHA and config.CV_KEY and config.SWAPS_PG_DSN):
         return set()
     ticketed = rq.open_tickets(client, rq.REASON_CAPTCHA, {b.get('roblox_nickname') for b in bots})
     empty = empty_bots({str(b.get('roblox_account_id')) for b in bots})
