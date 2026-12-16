@@ -28,7 +28,7 @@
 При `fixed`-тикете после успешного `repair` тикет → `status = resolved` (**и капча, и куки**). Это нужно, чтобы **повторный слом** бота трактовался как свежий инцидент: последний тикет будет `resolved` (не `fixed`), и воркер пойдёт обычным путём — заведёт новый тикет / авто-починит новой кукой, — а не зациклит применение старой куки из старого тикета.
 
 Прод-uuid для `/repair` берём прямо из `/broken` (поле `bot_id`). Postgres бэка нужен только списанию
-пустых ботов (капча, Adopt без лицензии, замодеренные TRADE): число предметов `/broken` не отдаёт.
+пустых ботов (капча, замодеренные TRADE): число предметов `/broken` не отдаёт.
 
 ### Списание замодеренных INVENTORY и пустых TRADE → `DEAD` (с 02.10, TRADE — с 19.10)
 
@@ -68,15 +68,21 @@ no-op. Дальше такого бота не чиним. Событие `bot_d
 - С 2026-12-13 шаг временно выключено (Алексей, 13.12: смотрим, ловят ли капчу в проде; вернуть — `True`): `WRITE_OFF_CAPTCHA = False` в `config.py`, капча-бот остаётся `BROKEN`
   с тикетом на ручную починку.
 
-### Списание пустых Adopt без трейд-лицензии → `DEAD` (с 16.10)
+### Adopt без трейд-лицензии → снова в прогрев (с 2026-12-17, Алексей)
 
-Сразу после капчи: бот **Adopt** (`game = 0`, `NO_LICENSE_EMPTY_GAMES` в `config.py`) из `/broken` с
-`reason = TRADE_NO_LICENSE`, `type` `TRADE` или `INVENTORY` и **0 предметов** в `inventory_items` уходит в
-`DEAD` той же ручкой, с теми же ключами и предохранителем, что капча.
+Бот **Adopt** (`REWARM_GAMES`) из `/broken` с `reason = TRADE_NO_LICENSE` не списывается. Всё это время он `BROKEN` в бэке
+и держит место в парке. Что делает `rewarm`:
 
-- Зачем: без лицензии бот не торгует, стока нет — терять нечего, а `BROKEN` держит место в лимите парка
-  (решение Алексея 16.10). Бот с предметами и MM2 — как раньше, `repair` с `bot_id`.
-- Тикетов на эту поломку нет. `exit_reason` — `no_license`. Список — в `general`.
+1. `accounts_p2p.status` → `pending_warmup`, снимает `adopt_ready` и `games.920587237` (иначе прогрев считает Adopt
+   пройденным). Прежние `status` и `iteration` кладёт в `accounts_p2p.rewarm`.
+2. Прогрев довёл бота до `ready` → возвращает прежний статус (`adopt_instant_sell_prod` / `adopt_swap_prod`) и `iteration`.
+3. Тем же циклом, без паузы после прогрева → гейт not-approved и `repair` свежей кукой, `rewarm` удаляется.
+
+- `iteration` прячем, потому что по нему ротаторы и заливки берут ботов из `ready`: иначе прод-бота увели бы.
+- Запись `adopt_swap` не трогаем, она остаётся `prod`.
+- Не вернулся за `REWARM_ALERT_H` (24 ч) или статус был не прод — алерт в `general`. Счётчик — `no_license_returns`.
+- С предметами и пустые — одинаково. MM2 без лицензии — как раньше, `repair` с `bot_id`.
+- До 17.12 пустых списывали в `DEAD` (`exit_reason = no_license`).
 
 ### Нет доступа к приватному серверу → переотправка VIP (с 14.10)
 
@@ -106,7 +112,7 @@ Adopt — `adopt_swap`; по `roblox_id`) и шлём `PATCH /bots/repair` с `p
 `repair` возвращает бота в прод, поэтому перед **каждым** вызовом (автопочинка кукой, `fixed`-тикет куки и
 капчи, приватка) бот проверяется ручкой `GET usermoderation.roblox.com/v2/not-approved`
 (`nap_gate.py`, функция `alive`). `REPAIR_ONLY_REASONS` (`STARTUP_FAILED`, `TRADE_NO_NEEDED_ITEMS_ON_BOT`,
-`TRADE_NO_LICENSE`) — без гейта (Алексей, 14.11): кука не ломалась, бот просто не запустился. Спека и итог A/B-теста — [ручка not-approved v2](https://claude.ai/artifact/DGsDyFdMfE8zykPNpu1VQA).
+`TRADE_NO_LICENSE` у MM2) — без гейта (Алексей, 14.11): кука не ломалась, бот просто не запустился. Спека и итог A/B-теста — [ручка not-approved v2](https://claude.ai/artifact/DGsDyFdMfE8zykPNpu1VQA).
 
 - Запрос защищённый, как в тесте: лицо профиля реги (`accounts_p2p.reg_info.data.fingerprint`), `curl_cffi`
   impersonate chrome, свой прокси бота (`accounts_p2p.proxy` → `dedicated-servers.group_proxies`, ключ
@@ -189,7 +195,8 @@ Adopt — `adopt_swap`; по `roblox_id`) и шлём `PATCH /bots/repair` с `p
 | `VIP_HUB_URL` / `VIP_API_KEY` / `VIP_TIMEOUT_SEC` / `VIP_MIN_BALANCE` | Worker3 для покупки VIP боту в проде без VIP; пустой ключ — не покупаем |
 | `GAMES[*].collection` / `vip_required`, `PRVT_REPAIR_COOLDOWN_SEC` | Откуда брать VIP-ссылку и код для `NO_ACCESS_TO_PRVT_SERVER`, нужен ли живой VIP; пауза против петли (3600 с) |
 | `SWAPS_PG_DSN` / `CAPTCHA_EMPTY_TYPES` | Postgres бэка (число предметов) / типы, которые списываем при капче и 0 предметов. Пустой DSN = шаг выключен |
-| `NO_LICENSE_EMPTY_GAMES` | Игры, где пустых с `TRADE_NO_LICENSE` списываем в `DEAD` (`(0,)` — Adopt) |
+| `REWARM_GAMES` | Игры, где бот с `TRADE_NO_LICENSE` уходит в прогрев (`(0,)` — Adopt) |
+| `REWARM_ALERT_H` | Бот без лицензии не вернулся за столько часов (24) — алерт |
 | `PROXY_MONGO_URI` / `PROXY_DB` / `PROXY_COLLECTION`, `GAMES[*].target` | Прокси ботов для гейта not-approved (`.env`; пусто = `repair` не делаем) / куда возвращаем бота — в лог Grafana |
 
 | `MONITORING_URL` / `MONITORING_KEY` | Сервис событий → Grafana (`bot_events`). Пусто = телеметрия off |

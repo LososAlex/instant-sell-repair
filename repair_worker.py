@@ -3,7 +3,6 @@
 Каждый цикл: GET /bots/broken ->
   сначала INVENTORY и пустые TRADE с незакрытым тикетом moderated -> DEAD (kill_moderated, ключ CV),
   потом TRADE/INVENTORY с капчей и 0 предметов -> DEAD (kill_captcha_empty, ключ CV + БД бэка),
-  потом Adopt с TRADE_NO_LICENSE и 0 предметов -> DEAD (kill_no_license_empty, то же),
   их дальше не чиним; по остальным ботам (как в прод-ФС):
   - есть активный тикет (queued/in_progress) -> пропуск, его чинят;
   - последний тикет fixed (воркер починки обновил accounts_p2p) -> до-применяем repair:
@@ -19,6 +18,7 @@
   NO_ACCESS_TO_PRVT_SERVER -> repair с VIP-ссылкой и кодом приватки из записи свопа
   (mm2_swap / adopt_swap); у MM2 только при живом VIP (vip_server_until): истёк — алерт,
   не куплен — покупаем через Worker3 (buy_vip_for_prod) и чиним новой ссылкой.
+  TRADE_NO_LICENSE у Adopt -> снова в прогрев, потом прежний статус и repair (rewarm).
 
 Куки берём из accounts_p2p. Прод-uuid для /repair берём из /broken (поле bot_id).
 enable после repair НЕ делаем — это сторона бэка. Логи -> logs/repair.log (ротация).
@@ -29,6 +29,7 @@ enable после repair НЕ делаем — это сторона бэка. �
 блокировка/бан — в прод не возвращаем: exit_reason locked/moderated + тикет moderated, дальше
 обычный путь kill_moderated; прочее — не чиним в этот проход. Не clean -> событие в Grafana.
 """
+import copy
 import logging
 import os
 import sys
@@ -429,8 +430,11 @@ def handle_broken(client, b):
         logging.info('нет доступа к приват-серверу: %s', name)
         repair_private(client, b, name)
         return
+    if reason == config.REASON_NO_LICENSE and b.get('game') in config.REWARM_GAMES:
+        rewarm(client, b, name)
+        return
     if reason in config.REPAIR_ONLY_REASONS:
-        # не кука: бот не запустился, нет нужных предметов или лицензии — repair без кук и без гейта
+        # не кука: бот не запустился, нет нужных предметов или лицензии (MM2) — repair без кук и без гейта
         # not-approved: аккаунт тот же, что и был в проде (Алексей, 14.11)
         repair([{'bot_id': b['bot_id']}])  # просто дёргаем ручку без кук
         return
@@ -602,28 +606,55 @@ def kill_captcha_empty(client, bots):
     return dead_batch(client, hits, total, rq.REASON_CAPTCHA, 'Капча, 0 предметов')
 
 
-def pick_no_license_empty(bots, empty, cap):
-    """Кого списать: reason TRADE_NO_LICENSE, игра из NO_LICENSE_EMPTY_GAMES, 0 предметов
-    (roblox_account_id в empty), только CAPTCHA_EMPTY_TYPES. -> (до cap ботов, кандидатов всего)."""
-    hits = [b for b in bots
-            if b.get('reason') == config.REASON_NO_LICENSE
-            and b.get('game') in config.NO_LICENSE_EMPTY_GAMES
-            and b.get('type') in config.CAPTCHA_EMPTY_TYPES
-            and str(b.get('roblox_account_id')) in empty]
-    return hits[:cap], len(hits)
+def rewarm_step(doc):
+    """Adopt без лицензии: что делать с ботом по записи accounts_p2p. start — в прогрев; wait — греется;
+    restore — прогрет, вернуть статус и в прод; repair — статус вернули, а repair ещё не прошёл; alien — статус
+    не прод и не мы его отправили греться: не трогаем."""
+    rw = doc.get('rewarm')
+    if not rw:
+        return 'start' if str(doc.get('status')).endswith('_prod') else 'alien'
+    if not rw.get('warmed_at'):
+        return 'restore' if doc.get('status') == 'ready' else 'wait'
+    return 'repair'
 
 
-def kill_no_license_empty(client, bots):
-    """Adopt без трейд-лицензии + 0 предметов -> DEAD (Алексей, 16.10): торговать не может, стока
-    нет — терять нечего, а BROKEN держит место в лимите парка. С предметами — repair, как раньше.
-    Тикетов на эту поломку нет, exit_reason — no_license. Возвращает bot_id списанных."""
-    if not (config.CV_KEY and config.SWAPS_PG_DSN):
-        return set()
-    rids = {str(b.get('roblox_account_id')) for b in bots if b.get('reason') == config.REASON_NO_LICENSE}
-    if not rids:
-        return set()
-    hits, total = pick_no_license_empty(bots, empty_bots(rids), config.MAX_DEAD_PER_TICK)
-    return dead_batch(client, hits, total, 'no_license', 'Adopt без лицензии, 0 предметов')
+def rewarm(client, b, name):
+    """Adopt без лицензии на трейд (Алексей, 17.12): не списываем, бот остаётся BROKEN.
+    accounts_p2p.status -> pending_warmup; прогрелся (ready) -> прежний статус и сразу repair свежей кукой.
+    Прежний статус и iteration лежат в accounts_p2p.rewarm, пока бот не вернулся в прод. iteration прячем:
+    по нему ротаторы и заливки берут ботов из ready, прод-бота увели бы в другой сервис. adopt_ready и отметку
+    об Adopt снимаем: с ними прогрев считает Adopt пройденным."""
+    acc, rid, now = cookies_col(client), b['roblox_account_id'], datetime.utcnow()
+    doc = acc.find_one({'roblox_id': {'$in': [int(rid), str(rid)]}})
+    if not doc:
+        _alert_once('rewarm', b['bot_id'], 'general', f'{tag(b)} <b>{name}</b> без лицензии, в accounts_p2p не найден')
+        return
+    name, rw, step = doc.get('username') or name, doc.get('rewarm') or {}, rewarm_step(doc)
+    if rw and now - rw['at'] > timedelta(hours=config.REWARM_ALERT_H):
+        _alert_once('rewarm', b['bot_id'], 'general', f'⚠️ {tag(b)} <b>{name}</b> без лицензии: за {config.REWARM_ALERT_H} ч '
+                    f'не вернулся из прогрева (статус {doc.get("status")}), держит место в парке')
+    if step == 'alien':
+        _alert_once('rewarm', b['bot_id'], 'general', f'{tag(b)} <b>{name}</b> без лицензии, но статус '
+                    f'{doc.get("status")}, не прод: в прогрев не отправляю')
+    elif step == 'start':
+        keep = {k: doc[k] for k in ('status', 'iteration') if k in doc}
+        if acc.update_one({'_id': doc['_id'], 'status': doc['status']}, {
+                '$set': {'status': 'pending_warmup', 'rewarm': {**keep, 'at': now}},
+                '$unset': {'adopt_ready': '', f'games.{config.ADOPT_PLACE}': '', 'iteration': ''},
+                '$inc': {'no_license_returns': 1}}).modified_count:
+            n = (doc.get('no_license_returns') or 0) + 1
+            mon.send_event(name, 'bot_rewarm_started', ev(b, n=n))
+            tg.send_message(f'{tag(b)} <b>{name}</b> без лицензии → в прогрев' + (f' ({n}-й раз)' if n > 1 else ''), 'general')
+    elif step == 'restore':
+        acc.update_one({'_id': doc['_id'], 'status': 'ready'}, {'$set': {
+            'rewarm.warmed_at': now, **{k: rw[k] for k in ('status', 'iteration') if k in rw}}})
+        logging.info('rewarm: %s прогрет, статус снова %s', name, rw['status'])
+    if step in ('restore', 'repair'):
+        res = alive(client, b, doc['_id'], name, 'repair_no_license', (doc.get('cookies') or [None])[0])
+        if res['outcome'] == 'clean' and repair([{'bot_id': b['bot_id'], 'roblox_auth': res['cookie']}]):
+            acc.update_one({'_id': doc['_id']}, {'$unset': {'rewarm': ''}})
+            mon.send_event(name, 'bot_rewarm_done', ev(b))
+            tg.send_message(f'{tag(b)} <b>{name}</b> перепрогрет, вернул в прод', 'general')
 
 
 _prev_broken = set()
@@ -663,7 +694,7 @@ def tick(client):
         logging.info('брокенов нет')
         return
     dead = set()
-    for kill in (kill_moderated, kill_captcha_empty, kill_no_license_empty):
+    for kill in (kill_moderated, kill_captcha_empty):
         try:
             dead |= kill(client, [b for b in bots if b.get('bot_id') not in dead])
         except Exception as e:  # списание не должно ломать починку остальных
@@ -697,16 +728,6 @@ def selfcheck():
     assert pick_captcha_empty(cb, {'d'}, empty, 20) == ([cb[0], cb[3]], 2)
     assert pick_captcha_empty(cb, {'d'}, empty, 1) == ([cb[0]], 2), 'предохранитель'
     assert pick_captcha_empty(cb, set(), set(), 20) == ([], 0)
-    # без лицензии + 0 предметов: только Adopt; MM2, VETERAN, с предметами и другой reason не трогаем
-    nl = [{'roblox_account_id': '1', 'type': 'TRADE', 'game': 0, 'reason': 'TRADE_NO_LICENSE'},
-          {'roblox_account_id': '2', 'type': 'TRADE', 'game': 0, 'reason': 'TRADE_NO_LICENSE'},
-          {'roblox_account_id': '3', 'type': 'TRADE', 'game': 4, 'reason': 'TRADE_NO_LICENSE'},
-          {'roblox_account_id': '4', 'type': 'VETERAN', 'game': 0, 'reason': 'TRADE_NO_LICENSE'},
-          {'roblox_account_id': '5', 'type': 'TRADE', 'game': 0, 'reason': 'TRADE_CAPTCHA_ERROR'},
-          {'roblox_account_id': '6', 'type': 'INVENTORY', 'game': 0, 'reason': 'TRADE_NO_LICENSE'}]
-    assert pick_no_license_empty(nl, {'1', '3', '4', '5', '6'}, 20) == ([nl[0], nl[5]], 2)
-    assert pick_no_license_empty(nl, {'1', '6'}, 1) == ([nl[0]], 2), 'предохранитель'
-    assert exit_code('no_license', {}) == 'no_license', 'без запроса к БД'
     # приватка: MM2 чиним только с живым VIP, Adopt — с тем, что есть
     now, link = datetime(2026, 10, 14), {'roblox_link': 'l', 'access_code': 'c'}
     assert prvt_problem({**link, 'vip_server_until': datetime(2026, 12, 1)}, True, now) is None
@@ -726,7 +747,53 @@ def selfcheck():
     assert game_of({'game': 4}).get('service') == mm2.get('service') and 'service' not in game_of({'game': 7})
     gate_selfcheck()
     hold_selfcheck()
+    rewarm_selfcheck()
     print('selfcheck ok')
+
+
+def rewarm_selfcheck():
+    """Adopt без лицензии: весь круг на заглушке mongo — прогрев, возврат статуса, repair."""
+    class Col:
+        def __init__(self, d):
+            self.d = d
+
+        def find_one(self, q):
+            return copy.deepcopy(self.d)
+
+        def update_one(self, q, u):
+            hit = q.get('status') in (None, self.d.get('status'))
+            for k, v in [*u.get('$set', {}).items(), *u.get('$unset', {}).items()] if hit else []:
+                *path, last = k.split('.')
+                d = self.d
+                for p in path:
+                    d = d[p]
+                d.pop(last, None) if v == '' else d.update({last: v})
+            return type('R', (), {'modified_count': int(hit)})()
+
+    g, sent, ok = globals(), [], [False, True]
+    saved = g['alive'], g['repair'], tg.send_message, mon.send_event
+    g['alive'] = lambda c, b, _id, name, action, cookie: {'outcome': 'clean', 'cookie': cookie}
+    g['repair'] = lambda items: sent.append(items) or ok.pop(0)
+    tg.send_message = mon.send_event = lambda *a, **k: None
+    try:
+        d = {'_id': 1, 'username': 'bot', 'status': 'adopt_swap_prod', 'iteration': '0.7', 'adopt_ready': True,
+             'games': {config.ADOPT_PLACE: {}, 'x': {}}, 'cookies': ['c']}
+        cl = {config.MONGO_DB: {config.MONGO_COLLECTION: Col(d)}}
+        b = {'bot_id': 'u1', 'roblox_account_id': '1', 'game': 0}
+        rewarm(cl, b, 'bot')
+        assert d['status'] == 'pending_warmup' and d['games'] == {'x': {}} and not {'adopt_ready', 'iteration'} & set(d)
+        d['status'] = 'starting_warmup'
+        rewarm(cl, b, 'bot')
+        assert d['status'] == 'starting_warmup' and not sent, 'греется — ждём'
+        d['status'] = 'ready'
+        rewarm(cl, b, 'bot')
+        assert d['status'] == 'adopt_swap_prod' and d['iteration'] == '0.7' and len(sent) == 1, 'прежний статус и repair'
+        assert d['rewarm'], 'repair не прошёл — метка остаётся, второй раз не греем'
+        rewarm(cl, b, 'bot')
+        assert sent[1] == [{'bot_id': 'u1', 'roblox_auth': 'c'}] and 'rewarm' not in d
+        assert rewarm_step({'status': 'done'}) == 'alien' and rewarm_step(d) == 'start'
+    finally:
+        g['alive'], g['repair'], tg.send_message, mon.send_event = saved
 
 
 def gate_selfcheck():

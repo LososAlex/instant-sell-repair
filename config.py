@@ -31,7 +31,7 @@ REASON_NO_PRVT = 'NO_ACCESS_TO_PRVT_SERVER'   # нет доступа к при�
 
 COOKIE_REASONS = [None, 'TRADE_INVALID_BOT_COOKIE']  # штатный слом -> починка по кукам (диспатч по state)
 CAPTCHA_REASONS = ['TRADE_CAPTCHA_ERROR']            # капча -> тикет на ручную починку
-REASON_NO_LICENSE = 'TRADE_NO_LICENSE'  # нет трейд-лицензии; пустой Adopt -> DEAD (см. ниже), иначе repair
+REASON_NO_LICENSE = 'TRADE_NO_LICENSE'  # нет трейд-лицензии: Adopt -> в прогрев (REWARM_GAMES), MM2 -> repair
 REPAIR_ONLY_REASONS = ['STARTUP_FAILED', 'TRADE_NO_NEEDED_ITEMS_ON_BOT', REASON_NO_LICENSE]  # просто дёрнуть /repair с bot_id, без кук
 
 SKIP_REASONS = []  # не поломка бота (бизнес-причина) -> пропуск без действий; сюда добавлять новые
@@ -49,9 +49,11 @@ WRITE_OFF_CAPTCHA = False
 # этого бэка (прод-БД IS). Пустой SWAPS_PG_DSN (или CV_KEY) = не списываем. VETERAN не трогаем.
 SWAPS_PG_DSN = os.environ.get('SWAPS_PG_DSN', '')
 CAPTCHA_EMPTY_TYPES = ('TRADE', 'INVENTORY')
-# Списание пустых без трейд-лицензии (с 2026-10-16): reason TRADE_NO_LICENSE + 0 предметов -> DEAD,
-# только эти игры (0 — Adopt). Типы, ключи и предохранитель — те же, что у капчи.
-NO_LICENSE_EMPTY_GAMES = (0,)
+# Нет трейд-лицензии в этих играх (0 — Adopt) -> бот снова в прогрев и обратно в прод (repair_worker.rewarm;
+# Алексей, 2026-12-17). До того пустых списывали в DEAD.
+REWARM_GAMES = (0,)
+ADOPT_PLACE = '920587237'   # Adopt в accounts_p2p.games: лицензию бот получает в этой игре прогрева
+REWARM_ALERT_H = 24         # не вернулся за столько часов -> алерт: BROKEN держит место в парке
 
 # reason не из KNOWN_REASONS -> считаем новым, разово алертим в general.
 KNOWN_REASONS = (COOKIE_REASONS + CAPTCHA_REASONS + REPAIR_ONLY_REASONS
